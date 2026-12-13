@@ -12,11 +12,13 @@
 
 1. **通信方式**：`AF_UNIX` + `SOCK_SEQPACKET`，使用文件系统路径（不是抽象命名空间），
    视觉是 server，决策是 client。两个程序独立启动，因此不用 `socketpair()`。
-2. **传输内容**：视觉 → 决策发送目标状态、裁判原始帧、视觉心跳；决策 → 视觉发送
+2. **传输内容**：视觉 → 决策发送目标状态、视觉心跳（状态）；决策 → 视觉发送
    行为模式、开火许可、目标白名单、无敌名单、自身位姿（可选）。
-3. **运动接口删除**：原 N2（视觉 → 导航 MCU 的 `NavData`）和 N6（`cmd_vel` 回传）
-   属于旧底盘方案，新架构中删除。底盘控制由决策/底盘程序直接负责，视觉不再持有
-   导航串口，也不再转发速度。
+   **原始裁判帧不再经过视觉转发**，改由导航/决策程序直接从云台板的导航串口（`USART1`）读取。
+3. **双串口分流（同连云台板）**：云台板（`sentry_gimbal`，DM MC02）对上位机拆出**两个独立串口**：
+   - **视觉串口**（`vision-uart` = USB CDC ACM，`cdc_acm_uart0`）：仅连视觉 `sentry`，只跑 AB 协议（43 B 反馈 / 29 B 控制），不含裁判帧、不含底盘速度。
+   - **导航串口**（`navigation-uart` = `USART1` PA9/PA10，921600 8N1）：连导航/决策程序，下行 9 B 底盘速度帧（云台板再经板间串口 `USART10` 2 Mbps 转发给底盘板 `sentry_chassis`），上行透传原始裁判帧（底盘板 `USART10` 115200 → 板间串口 v4 → 云台板重组 → `USART1` TX）。
+   原视觉侧的 N2（视觉 → 导航 MCU 的 `NavData`）和 N6（`cmd_vel` 回传）在新架构中删除，视觉不再持有导航串口，也不再转发速度或裁判帧。
 4. **不再依赖 ROS**：`sentry` 不再 `find_package(rclcpp/std_msgs/geometry_msgs/sp_msgs)`，
    不需要 `source /opt/ros/humble/setup.bash`。
 5. **仍存在的关键约束**：追击需要“目标坐标系 + 朝向基准”。视觉会同时给出云台系、
@@ -35,26 +37,41 @@
  [相机] ───────────▶│  Vision（本仓库 sentry）                                │
                     │    ├─ YOLO → Tracker → Aimer → Shooter                 │
                     │    ├─ UDS Server（/tmp/rm_sentry/vision.sock）          │
-                    │    └─ 云台 AB 串口 / 裁判帧                              │
+                    │    └─ 视觉串口（USB CDC，仅 AB 协议：43B 反馈 / 29B 控制）│
                     │            ▲                          │                │
-                    │            │ 目标/裁判/心跳             │ 模式/开火/名单   │
+                    │            │ 目标状态 / 视觉心跳       │ 模式/开火/名单   │
                     │            │                          ▼                │
-                    │  Decision（独立 C++ 程序，UDS Client）                  │
-                    │    ├─ 行为状态机 / 目标选择 / 开火许可                   │
-                    │    ├─ 底盘控制（直连底盘 MCU，不再经过视觉）              │
-                    │    └─ 定位 / 路径 / 追击控制                            │
+                    │  Decision / Nav（独立 C++ 程序，UDS Client）            │
+                    │    ├─ 行为状态机 / 目标选择 / 开火许可 / 裁判帧解析      │
+                    │    ├─ 定位 / 路径 / 追击控制                            │
+                    │    └─ 导航串口（USART1 921600：下行 9B 速度 / 上行裁判帧）│
+                    └─────────────┬──────────────────────────┬───────────────┘
+                                  │ USB CDC (vision-uart)    │ USART1 921600 (navigation-uart)
+                                  │ AB 协议                  │ RX: 9B 速度 / TX: 原始裁判帧
+                                  ▼                          ▼
+                    ┌──────────────────── 云台板（sentry_gimbal, DM MC02）───┐
+                    │  小 Yaw / Pitch / 发射机构 / 外置 CAN3 IMU / 遥控 DR16  │
+                    │  InterBoardEndpoint (USART10, 2 Mbps, v4)              │
+                    └────────────────────────────┬───────────────────────────┘
+                                                 │ 板间串口 v4 (2 Mbps)
+                                                 │ 云台→底盘: 速度/大Yaw | 底盘→云台: 裁判帧/反馈
+                                                 ▼
+                    ┌──────────────────── 底盘板（sentry_chassis, DM MC02）──┐
+                    │  底盘驱动 / 大 Yaw                                      │
+                    │  referee-uart (USART10, 115200 8N1) ◀── [裁判系统]      │
                     └────────────────────────────────────────────────────────┘
 ```
 
-| 角色 | 职责 | 与视觉的连接 |
+| 角色 | 职责 | 物理/通信连接 |
 |---|---|---|
-| Vision | 识别、跟踪、瞄准、开火判断；裁判帧入口；UDS server | 相机、云台 UART |
-| Decision | 行为、目标选择、开火许可、底盘/追击控制；UDS client | 只通过 UDS |
-| 云台电控 | 执行 yaw/pitch、摩擦轮；转发裁判帧 | 云台 UART |
-| 底盘 MCU | 执行底盘速度 | 由决策/底盘程序直连，**不经过视觉** |
+| Vision | 识别、跟踪、瞄准、开火判断；UDS server | 相机；云台板视觉串口（USB CDC，仅 AB 协议）；UDS |
+| Decision / Nav | 行为、目标选择、开火许可、裁判帧解析、底盘/追击控制；UDS client | UDS（连视觉）；云台板导航串口（USART1 921600，发 9B 速度 + 读原始裁判帧） |
+| 云台电控（`sentry_gimbal`） | 执行小 Yaw/Pitch、摩擦轮/拨盘；仲裁遥控/导航/视觉；经板间转发底盘速度、向导航串口透传原始裁判帧 | USB CDC（视觉 AB）；USART1 921600（导航/决策）；USART10 2M（板间连底盘板） |
+| 底盘电控（`sentry_chassis`） | 执行底盘速度与大 Yaw；接收裁判系统串口并通过板间转发给云台板 | USART1 2M（板间连云台板）；USART10 115200（裁判系统，**不直接连 Jetson**） |
 
-> 关键变化：视觉从“串口网关 + 底盘速度转发”退化为“感知/瞄准 + UDS 服务端”。
-> 这样视觉不再关心底盘协议，也不再需要导航 MCU 的串口。
+> 关键变化：上位机与同一块云台板之间拆为**两路独立串口**——视觉只走 USB CDC（AB 协议），
+> 负责感知/瞄准 + UDS 服务端；导航/决策走 USART1（921600），直接读取原始裁判帧并下发 9 字节底盘速度
+> （经云台板板间链路转发给底盘板）。视觉不再持有导航串口，也不再承担裁判帧转发。
 
 ---
 
@@ -158,7 +175,7 @@ static_assert(sizeof(Header) == 28);
 | 值 | 名称 | 方向 | 载荷 | 频率 |
 |---|---|---|---|---|
 | 1 | `VisionTarget` | 视觉 → 决策 | `TargetState` | ≤ 50 Hz |
-| 2 | `VisionReferee` | 视觉 → 决策 | `RefereeFrame` | 随裁判帧（1–10 Hz） |
+| 2 | `VisionReferee` | 视觉 → 决策（**已废弃/保留号**） | `RefereeFrame` | 不再使用（裁判帧改由导航串口直读） |
 | 3 | `VisionStatus` | 视觉 → 决策 | `VisionStatus` | 10 Hz |
 | 16 | `DecisionCommand` | 决策 → 视觉 | `DecisionCommand` | 10 Hz（心跳） |
 | 17 | `DecisionTargetSelection` | 决策 → 视觉 | `TargetSelection` | 变化时 + 1 Hz |
@@ -200,23 +217,22 @@ static_assert(sizeof(TargetState) == 64);
   以 `world_*`/EKF 为准。
 - `gimbal_yaw/pitch` 用于决策做“云台系 → 底盘系/场地系”的旋转。
 
-#### `RefereeFrame`（视觉 → 决策，260 字节）
+#### `RefereeFrame`（**已废弃/保留定义**，260 字节）
 
 ```cpp
 #pragma pack(push, 1)
 struct RefereeFrame {
   uint16_t cmd_id;     // 裁判命令码，如 0x0001/0x0003/0x0201/0x0203/0x0204
   uint16_t len;        // data 有效长度，<= 256
-  uint8_t data[256];   // 原始载荷（视觉已校验 CRC8/CRC16，转发时不再带 CRC）
+  uint8_t data[256];   // 原始载荷
 };
 #pragma pack(pop)
 static_assert(sizeof(RefereeFrame) == 260);
 ```
 
-- 视觉是裁判帧唯一入口；决策不再直接接云台串口。
-- 视觉应转发**所有**收到的裁判帧（至少 `0x0001/0x0003/0x0201/0x0203/0x0204`）。
-- `0x0203` 的 `angle` 单位是**度**，正北为 0；`0x0001` 的 `game_progress` 在
-  第一个字节的高 4 位（与官方位域一致）。
+- **已不再经视觉 UDS 转发**：电控 `sentry_gimbal` 将视觉（USB CDC，AB 协议）与导航（`USART1` 921600）拆为两路独立串口，原始裁判帧由底盘板 `USART10` → 板间链路 → 云台板 `InterBoardRefereeSource` → 云台板 `USART1` TX 直接透传给导航/决策程序。
+- `MsgType::VisionReferee (2)` 与本结构体仅作协议号保留，决策侧应直接从导航串口按官方裁判协议校验 CRC8/CRC16 并解析（`0x0001/0x0003/0x0201/0x0203/0x0204` 等）。
+- `0x0203` 的 `angle` 单位是**度**，正北为 0；`0x0001` 的 `game_progress` 在第一个字节的高 4 位（与官方位域一致）。
 
 #### `VisionStatus`（视觉 → 决策，12 字节）
 
@@ -224,7 +240,7 @@ static_assert(sizeof(RefereeFrame) == 260);
 #pragma pack(push, 1)
 struct VisionStatus {
   uint8_t tracking_state; // 同 TargetState.state
-  uint8_t game_progress;  // 0..4，4=比赛中；视觉自己解析 0x0001
+  uint8_t game_progress;  // 已无视觉侧裁判来源（默认 0，比赛阶段由决策从导航串口解析）
   uint8_t camera_ok;      // 1=相机有帧
   uint8_t gimbal_ok;      // 1=云台反馈新鲜
   uint32_t frame_count;   // 视觉主循环计数
@@ -315,7 +331,7 @@ static_assert(sizeof(DecisionPose) == 28);
 |---|---|
 | `VisionTarget` | ≤ 50 Hz（按 20 ms 节流） |
 | `VisionStatus` | 10 Hz |
-| `VisionReferee` | 收到即发（1–10 Hz） |
+| `VisionReferee` | **已废弃**（改由导航串口直读，不走 UDS） |
 | `DecisionCommand` | 10 Hz 心跳；变化时立即发 |
 | `DecisionTargetSelection`/`DecisionInvincible` | 变化时 + 1 Hz |
 | `DecisionPose` | 50 Hz（可选） |
@@ -330,8 +346,7 @@ static_assert(sizeof(DecisionPose) == 28);
   其它消息不能给开火许可续期。否则 false。
 - `TargetSelection`/`InvincibleList` 过期后恢复默认（不限制 / 空）。
 - 决策断线不影响视觉继续识别/跟踪，但不开火。
-- Release 构建下视觉还会用 `game_progress == 4` 做总门控；没收到 `0x0001` 时
-  `game_progress=0`，视觉不控制、不开火。Debug 构建没有这个门控，便于台架调试。
+- **注意（待清理遗留门控）**：当前 `sentry.cpp` 的 Release 构建下仍残留 `game_progress == 4` 总门控；但由于视觉串口（USB CDC AB）已不收裁判帧，`game_progress` 会恒为 0，导致 Release 下视觉不控制、不开火。需改为由决策依据导航串口读到的裁判帧统一控制 `fire_enable`/`mode`，或由决策通过 UDS 通知比赛阶段。
 - 因此**单独启动视觉、没有决策连接时不会开火**；台架调试需要同时启动决策，
   或临时改代码放开这个门控。
 
@@ -500,27 +515,22 @@ while (running) {
 
 ### 4.4 决策收什么、怎么用
 
-| 消息 | 用途 | 关键字段 |
+| 来源 / 消息 | 用途 | 关键字段 |
 |---|---|---|
-| `VisionTarget` | 追击/瞄准目标 | `valid`、`state`、`target_id`、`gimbal_*`、`world_*`、`gimbal_yaw` |
-| `VisionReferee` | 比赛阶段/血量/位置/增益 | `cmd_id`、`len`、`data` |
-| `VisionStatus` | 视觉健康/比赛阶段 | `tracking_state`、`game_progress`、`camera_ok`、`gimbal_ok` |
+| UDS `VisionTarget` | 追击/瞄准目标 | `valid`、`state`、`target_id`、`gimbal_*`、`world_*`、`gimbal_yaw` |
+| UDS `VisionStatus` | 视觉健康 | `tracking_state`、`camera_ok`、`gimbal_ok`、`frame_count` |
+| **导航串口（云台板 `USART1` TX，921600 8N1）** | **原始裁判帧**（比赛阶段/血量/位置/增益） | 标准官方裁判帧（含帧头 `0xA5`、CRC8、`cmd_id`、`data`、CRC16） |
 
-裁判帧解析示例：
+> 导航串口与云台板是双向复用的：
+> - **决策/导航 → 云台板（RX）**：9 字节底盘速度帧 `[0xAA, 0x06, vx_lo, vx_hi, vy_lo, vy_hi, wz_lo, wz_hi, xor]`（小端 `int16 / 1000`，`+X` 前、`+Y` 左、`+wz` 逆时针，平移在云台系），云台板经板间串口转发给底盘板。
+> - **云台板 → 决策/导航（TX）**：原始裁判帧透传（底盘板 `USART10` 115200 → 板间串口 v4 → 云台板重组 → `USART1` TX 原样发出）。
 
-```cpp
-if (msg.type == io::uds::MsgType::VisionReferee) {
-  io::uds::RefereeFrame f{};
-  std::memcpy(&f, payload, sizeof(f));
-  switch (f.cmd_id) {
-    case 0x0001: /* game_progress = f.data[0] >> 4; */ break;
-    case 0x0003: /* 己方血量 */ break;
-    case 0x0201: /* 本机器人血量/热量 */ break;
-    case 0x0203: /* 本机器人 x/y/angle（angle 单位度） */ break;
-    case 0x0204: /* 回血增益 */ break;
-  }
-}
-```
+决策侧从导航串口解包校验 CRC8/CRC16 后，按 `cmd_id` 分发：
+- `0x0001`：`game_progress = data[0] >> 4`（比赛阶段）；
+- `0x0003`：己方/双方机器人血量；
+- `0x0201`：本机器人血量/热量/权限；
+- `0x0203`：本机器人场地 `x/y/angle`（`angle` 单位度）；
+- `0x0204`：回血/增益状态。
 
 ### 4.5 追击坐标与朝向基准（必须确认）
 
@@ -657,10 +667,12 @@ while (!exiter.exit()) {
 ipc.stop();
 ```
 
-> 注意：`Gimbal::parse_referee_data` 的 `switch` 在 `0x0201/0x0202` 后没有 `break`，
-> 会继续落入 `default`，所以注册 `nav_referee_callback` 能收到**所有**裁判帧；
-> 注册 `referee_callback` 只能收到 `0x0201/0x0202`。视觉侧刻意用
-> `nav_referee_callback` 作为唯一 sink，避免旧方案里 `0x0001` 被丢掉的问题。
+> **注意（当前代码与电控实机差异，待清理）**：当前 `sentry.cpp` 仍注册了 `Gimbal` 的
+> `nav_referee_callback` 并转发 `ipc.send_referee`、维护 `game_progress`，但实际云台板
+> `sentry_gimbal` 的视觉串口（USB CDC）只跑 AB 协议，**不会下发裁判帧**；裁判帧由云台板
+> 导航串口（`USART1` TX）直接发给导航/决策程序。因此视觉侧上述裁判回调在实机上不会触发，
+> 后续应移除 `sentry.cpp` 中的 `VisionReferee` 转发以及 Release 下的 `game_progress == 4` 门控
+> （改为完全依赖决策下发的 `DecisionCommand`）。
 
 ### 5.4 CMake 与配置
 
@@ -717,14 +729,14 @@ ipc_socket_path: "/tmp/rm_sentry/vision.sock"
 | 编号 | 功能 | 方向 | UDS 载体 | 状态 |
 |---|---|---|---|---|
 | N1 | 追击目标位置 | 视觉 → 决策 | `VisionTarget` | 新方案主接口 |
-| N2 | 导航速度下发 `NavData` | 视觉 → 导航 MCU | **删除** | 旧底盘方案，不再使用 |
-| N3 | 裁判系统数据转发 | 视觉 → 决策 | `VisionReferee` | 新方案 |
+| N2 | 导航速度下发 `NavData` | 视觉 → 导航 MCU | **删除（改由导航/决策直连云台板 USART1）** | 9 字节速度帧直接由导航/决策发给云台板，再经板间转发到底盘板 |
+| N3 | 裁判系统原始帧 | 云台板 → 导航/决策 | **不走 UDS（导航串口 `USART1` TX 直读）** | 底盘板 `USART10` → 板间 → 云台板 `USART1` TX |
 | N4 | 无敌敌人名单 | 决策 → 视觉 | `DecisionInvincible` | 新方案 |
 | N5 | 指定自瞄目标 | 决策 → 视觉 | `DecisionTargetSelection` | 新方案 |
 | N6 | 导航速度回传 `cmd_vel` | 导航 → 视觉 | **删除** | 旧底盘方案，不再使用 |
 | N7 | 目标状态/丢失 | 视觉 → 决策 | `VisionTarget.state` | 新方案 |
 | N8 | 全向感知/搜索协同 | 决策 ↔ 视觉 | `DecisionCommand.mode` + 视觉搜索 | 第一版保留正弦扫掠 |
-| N9 | 比赛阶段/血量/复活 | 视觉 → 决策 | `VisionReferee` + `VisionStatus` | 新方案 |
+| N9 | 比赛阶段/血量/复活 | 云台板 → 导航/决策 | **导航串口裁判帧直读**（不再经视觉转发） | 决策本地解析后通过 `DecisionCommand` 控火/控模 |
 | N10 | 自身位姿/运动补偿 | 决策 → 视觉 | `DecisionPose` | 可选，第一版只保存 |
 | N11 | 开火许可 | 决策 → 视觉 | `DecisionCommand.fire_enable` | 新方案 |
 | N12 | 行为模式 | 决策 → 视觉 | `DecisionCommand.mode` | 新方案 |
@@ -733,8 +745,7 @@ ipc_socket_path: "/tmp/rm_sentry/vision.sock"
 
 - **N1/N7**：`VisionTarget` 同时给出 `valid/state/id`、云台系、世界系、云台 yaw。
   决策用 `state` 区分 `TEMP_LOST` 和 `LOST`；用 `world_*` 做预测、`gimbal_*` 做瞬时方位。
-- **N3/N9**：视觉把 `0x0001/0x0003/0x0201/0x0203/0x0204` 原样转发；决策解析。
-  视觉自身只解析 `0x0001` 的 `game_progress` 做门控。
+- **N3/N9**：原始裁判帧不再经视觉串口或 UDS 转发，而是由底盘板 `USART10`（115200）→ 板间串口 v4 → 云台板 `InterBoardRefereeSource` → 云台板导航串口 `USART1` TX（921600）直接发给导航/决策程序，由决策本地解析；比赛阶段门控由决策通过 `DecisionCommand` 下发给视觉。
 - **N4**：决策发 1-based 无敌 ID；视觉剔除。断线 500 ms 后自动清空。
 - **N5**：`enabled=1` 时只打白名单；`enabled=0` 不限制。不再有“空数组=不限制”的歧义。
   视觉默认还会剔除 5 号步兵和前哨站（沿用旧 `armor_filter`）；若决策需要打前哨站，
@@ -798,7 +809,7 @@ ipc_socket_path: "/tmp/rm_sentry/vision.sock"
 2. **心跳**：决策 10 Hz 发 `DecisionCommand`；视觉日志显示 `connected/fresh`。
 3. **目标**：静态目标，决策收到 `VisionTarget`，核对 `valid/id/gimbal_*/world_*`。
 4. **开火许可**：决策切 `fire_enable=0/1`，视觉 `command.shoot` 跟随。
-5. **裁判**：云台接裁判帧，决策收到 `VisionReferee`，核对 `cmd_id/len/data`。
+5. **裁判与导航串口**：底盘板接裁判系统，经板间转发到云台板，导航/决策从云台板导航串口（`USART1` 921600）直接收到原始裁判帧并核对 `cmd_id/len/data`，同时下发 9B 速度帧验证底盘响应。
 6. **断线**：拔掉决策/杀进程，视觉 500 ms 内 `fire_enable=false`；决策重连成功。
 7. **重启**：先启决策再启视觉、先启视觉再启决策，两种顺序都能连上。
 8. **权限**：不同用户启动决策时，确认 `SO_PEERCRED`/组权限行为符合预期。
@@ -830,8 +841,7 @@ ipc_socket_path: "/tmp/rm_sentry/vision.sock"
    后续可删除，避免误用。
 7. **过滤逻辑**：第一版在 `sentry.cpp` 内联过滤，和 `omniperception` 有重复；
    后续可抽公共函数。
-8. **`SentryDecider` 删除**：旧的血量撤退/阶段门控不再由视觉执行；决策必须接管，
-   否则比赛未开始/低血量时没有行为。
+8. **`SentryDecider` 删除与 Release 门控清理**：旧的血量撤退/阶段门控不再由视觉执行，决策必须接管；同时当前 `sentry.cpp` Release 构建下仍残留 `game_progress == 4` 门控，而视觉 USB CDC（AB 协议）不再收到裁判帧，**必须在实车前移除该门控或改由决策通过 UDS 告知比赛阶段**，否则 Release 下视觉永远不开火/不控制。
 
 ---
 
@@ -987,11 +997,11 @@ inline uint16_t crc16(const uint8_t * data, std::size_t len)
 | 旧接口 | 旧载体 | 新替代 |
 |---|---|---|
 | 追击目标 | `auto_aim_target_pos` String | `VisionTarget` |
-| 裁判转发 | `nav_referee_data` UInt8MultiArray | `VisionReferee` |
+| 裁判转发 | `nav_referee_data` UInt8MultiArray | 不走 UDS；云台板导航串口（`USART1` TX）直读 |
 | 无敌名单 | `enemy_status` | `DecisionInvincible` |
 | 指定目标 | `autoaim_target` | `DecisionTargetSelection` |
 | 开火/模式 | 无 | `DecisionCommand` |
-| 导航速度 | `NavData` 55B + `cmd_vel` | 删除，底盘归决策 |
+| 导航速度 | `NavData` 55B + `cmd_vel` | 从视觉删除；导航/决策经云台板 `USART1` 发 9B 速度帧 |
 | 视觉状态 | 无 | `VisionStatus` |
 
 旧 ROS 方案的已知问题（仅作历史记录）：
@@ -1025,3 +1035,4 @@ inline uint16_t crc16(const uint8_t * data, std::size_t len)
 5. `DecisionPose` 第一版是否发？如果不发，边跑边打暂不实现。
 6. 目标白名单/无敌名单的 1-based ID 是否与决策内部编号一致？
 7. 是否需要多决策 client（例如调试工具同时接入）？
+8. 视觉 `sentry.cpp` 残留的 `game_progress == 4` Release 门控：直接移除（全由决策 `fire_enable`/`mode` 控制），还是新增 UDS 字段由决策同步比赛阶段？
