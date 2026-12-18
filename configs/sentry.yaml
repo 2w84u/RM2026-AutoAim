@@ -63,19 +63,19 @@ max_temp_lost_count: 15
 outpost_max_temp_lost_count: 75
 
 #####-----aimer参数-----#####
-yaw_offset: 0 # degree
+yaw_offset: -2.3 # degree
 pitch_offset: 0    # degree
 comming_angle: 55 # degree
 leaving_angle: 20 # degree
 decision_speed: 7 # rad/s
 high_speed_delay_time: 0.0 # s
-low_speed_delay_time: 0.0 # s
+low_speed_delay_time: 0.3 # s
 
 #####-----shooter参数-----#####
 first_tolerance: 3 # degree
 second_tolerance: 2 # degree
 judge_distance: 2 # m
-auto_fire: true
+auto_fire: false
 
 #####-----相机参数-----#####
 camera_name: "hikrobot"
@@ -98,6 +98,7 @@ t_camera2gimbal: [0.1676905700520738, 0.064243414188492484, 0.030404753816238167
 #####-----gimbal参数-----#####
 com_port: "/dev/serial/by-id/usb-Zephyr_Project_SkyWalker_Vision_313336353233510B001A0012-if00"
 nav_com_port: "/dev/ttyUSB1"
+ipc_socket_path: "/tmp/rm_sentry/vision.sock"
 yaw_kp: 0
 yaw_kd: 0
 pitch_kp: 0
@@ -105,12 +106,12 @@ pitch_kd: 0
 
 #####-----planner参数-----#####
 # MPC 弹速反馈无效时读取此值，m/s；沿用原规划器的 22 m/s。
-default_bullet_speed: 22.0
+default_bullet_speed: 15.0
 fire_thresh: 0.0035
-max_yaw_acc: 50
+max_yaw_acc: 30
 Q_yaw: [9e6, 0]
 R_yaw: [1]
-max_pitch_acc: 100
+max_pitch_acc: 30
 Q_pitch: [9e6, 0]
 R_pitch: [1]
 

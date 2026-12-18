@@ -25,6 +25,7 @@
 #include "tasks/auto_aim/yolo.hpp"
 #include "tools/exiter.hpp"
 #include "tools/logger.hpp"
+#include "tools/recorder.hpp"
 #include "detection_timing_panel.hpp"
 
 using Clock = std::chrono::steady_clock;
@@ -34,7 +35,11 @@ const std::string keys =
   "{help h usage ? |                     | 输出命令行参数说明}"
   "{@config-path   | configs/sentry.yaml | yaml 配置文件路径 }"
   "{enable-control | true                | 开启云台跟随，默认开启，始终不开火 }"
-  "{detect-timing  | true                | 显示 detect 分段耗时及最近 60 帧统计 }";
+  "{detect-timing  | true                | 显示 detect 分段耗时及最近 60 帧统计 }"
+  "{headless       | false               | 无头模式：不创建任何窗口，终端约每秒刷新一次帧率 }"
+  "{allow-unlit    | false               | 允许灯条未亮（extinguish）的装甲板参与跟踪、预测与瞄准 }"
+  "{record         | false               | 保存视频与对应云台四元数到 records/（仅记录云台姿态有效的帧）}"
+  "{record-fps     | 30                  | 录像帧率上限，同时作为保存视频的帧率 }";
 
 namespace
 {
@@ -97,6 +102,7 @@ struct PlanView
   Clock::time_point source_time{};
   Clock::time_point computed{};
   double solve_ms = 0;
+  bool tx_fire_request = false;
   std::string status = "Waiting for live image and pose";
   std::string control_status = "RX ONLY - no serial TX";
 };
@@ -180,9 +186,9 @@ private:
       output.control_status = "TX STOP: no valid MPC command";
     else {
       tx = output.plan;
-      output.control_status = "TX FOLLOW - FIRE DISABLED";
+      output.control_status = "TX FOLLOW";
     }
-    // Fire is a literal false on every path, irrespective of Plan::fire or auto_fire.
+    output.tx_fire_request = tx.control && tx.fire;
     control_gimbal_->send(
       tx.control, tx.fire, tx.yaw, tx.yaw_vel, tx.yaw_acc, tx.pitch, tx.pitch_vel, tx.pitch_acc);
   }
@@ -277,7 +283,8 @@ public:
   }
 
   std::vector<std::optional<cv::Point>> pixels(
-    const std::vector<Eigen::Vector3d> & world, const Eigen::Matrix3d & gimbal2world) const
+    const std::vector<Eigen::Vector3d> & world, const Eigen::Matrix3d & gimbal2world,
+    const cv::Point2d & display_scale) const
   {
     std::vector<std::optional<cv::Point>> result(world.size());
     std::vector<cv::Point3d> camera_points;
@@ -297,7 +304,7 @@ public:
       const auto & p = image_points[i];
       if (std::isfinite(p.x) && std::isfinite(p.y) &&
           std::abs(p.x) < 1e6 && std::abs(p.y) < 1e6)
-        result[indices[i]] = cv::Point(cvRound(p.x), cvRound(p.y));
+        result[indices[i]] = cv::Point(cvRound(p.x * display_scale.x), cvRound(p.y * display_scale.y));
     }
     return result;
   }
@@ -319,28 +326,33 @@ void draw_path(cv::Mat & image, const std::vector<std::optional<cv::Point>> & po
 }
 
 void draw_polygon(cv::Mat & image, const std::vector<cv::Point2f> & points,
-                  const cv::Scalar & color)
+                  const cv::Scalar & color, const cv::Point2d & display_scale)
 {
   if (points.empty()) return;
   std::vector<std::optional<cv::Point>> polygon;
+  polygon.reserve(points.size() + 1);
   for (const auto & p : points) {
     if (!std::isfinite(p.x) || !std::isfinite(p.y) ||
         std::abs(p.x) > 1e6 || std::abs(p.y) > 1e6) return;
-    polygon.emplace_back(cv::Point(cvRound(p.x), cvRound(p.y)));
+    polygon.emplace_back(cv::Point(cvRound(p.x * display_scale.x), cvRound(p.y * display_scale.y)));
   }
   polygon.push_back(polygon.front());
   draw_path(image, polygon, color);
 }
 
 void draw_camera(
-  cv::Mat & image, const std::list<auto_aim::Armor> & detections,
+  cv::Mat & image, const cv::Size & source_size, const std::list<auto_aim::Armor> & detections,
   const std::optional<auto_aim::Target> & target, auto_aim::Solver & solver,
   const Projection & projection, const PlanView & view, bool pose_valid)
 {
+  const cv::Point2d display_scale(
+    static_cast<double>(image.cols) / source_size.width,
+    static_cast<double>(image.rows) / source_size.height);
   for (const auto & armor : detections) {
-    draw_polygon(image, armor.points, detection_color);
-    const cv::Point origin(std::clamp(cvRound(armor.center.x), 0, image.cols - 1),
-      std::clamp(cvRound(armor.center.y), 18, image.rows - 1));
+    draw_polygon(image, armor.points, detection_color, display_scale);
+    const cv::Point origin(
+      std::clamp(cvRound(armor.center.x * display_scale.x), 0, image.cols - 1),
+      std::clamp(cvRound(armor.center.y * display_scale.y), std::min(18, image.rows - 1), image.rows - 1));
     text(image, fmt::format("{} {} {:.2f}", auto_aim::COLORS.at(armor.color),
       auto_aim::ARMOR_NAMES.at(armor.name), armor.confidence), origin.x, origin.y,
       detection_color, 0.6);
@@ -348,10 +360,10 @@ void draw_camera(
   if (!pose_valid || !target) return;
   const Eigen::Matrix3d rotation = solver.R_gimbal2world();
   for (const auto & xyza : target->armor_xyza_list()) {
-    if (!projection.pixels({xyza.head<3>()}, rotation).front()) continue;
+    if (!projection.pixels({xyza.head<3>()}, rotation, display_scale).front()) continue;
     draw_polygon(image,
       solver.reproject_armor(xyza.head<3>(), xyza[3], target->armor_type, target->name),
-      tracked_color);
+      tracked_color, display_scale);
   }
   if (!view.trace || !view.plan.control) return;
   const auto & trace = *view.trace;
@@ -362,15 +374,16 @@ void draw_camera(
     command_path.push_back(
       from_ypr(trace.solution(0, i), trace.solution(2, i)) * Eigen::Vector3d::UnitX() * distance);
   }
-  draw_path(image, projection.pixels(aim_path, rotation), reference_color);
-  draw_path(image, projection.pixels(command_path, rotation), command_color, 3);
-  const auto aim = projection.pixels({trace.aim_xyza[auto_aim::HALF_HORIZON].head<3>()}, rotation);
+  draw_path(image, projection.pixels(aim_path, rotation, display_scale), reference_color);
+  draw_path(image, projection.pixels(command_path, rotation, display_scale), command_color, 3);
+  const auto aim = projection.pixels(
+    {trace.aim_xyza[auto_aim::HALF_HORIZON].head<3>()}, rotation, display_scale);
   if (aim.front() && cv::Rect(0, 0, image.cols, image.rows).contains(*aim.front()))
     cv::drawMarker(image, *aim.front(), reference_color, cv::MARKER_DIAMOND, 22, 2);
   const Eigen::Vector3d current = rotation * Eigen::Vector3d::UnitX() * distance;
   const Eigen::Vector3d command =
     from_ypr(view.plan.yaw, view.plan.pitch) * Eigen::Vector3d::UnitX() * distance;
-  const auto direction = projection.pixels({current, command}, rotation);
+  const auto direction = projection.pixels({current, command}, rotation, display_scale);
   if (direction[0] && direction[1]) {
     auto a = *direction[0], b = *direction[1];
     if (cv::clipLine(image.size(), a, b))
@@ -459,7 +472,8 @@ void draw_directions(cv::Mat & canvas, const std::optional<Eigen::Quaterniond> &
   text(canvas, control_status, 990, 986, command_color, 0.5);
 }
 
-int run(const std::string & config_path, bool enable_control, bool detect_timing)
+int run(const std::string & config_path, bool enable_control, bool detect_timing, bool headless,
+        bool allow_unlit, bool record, double record_fps)
 {
   const auto yaml = YAML::LoadFile(config_path);
   const double default_speed = yaml["default_bullet_speed"].as<double>();
@@ -469,25 +483,43 @@ int run(const std::string & config_path, bool enable_control, bool detect_timing
   tools::Exiter exiter;
   // Only the opt-in planning worker can send; no IMU forwarding or navigation callbacks.
   io::Gimbal gimbal(config_path);
-  io::Camera camera(config_path);
+  io::Camera camera(config_path, enable_control
+    ? io::CameraFramePolicy::keep_queued : io::CameraFramePolicy::keep_latest);
   auto_aim::YOLO yolo(config_path, false);
   yolo.set_timing_enabled(detect_timing);
-  DetectionTimingPanel timing_panel(detect_timing);
+  DetectionTimingPanel timing_panel(detect_timing && !headless);
   auto_aim::Solver solver(config_path);
   auto tracker = std::make_unique<auto_aim::Tracker>(config_path, solver);
+  tracker->set_allow_unlit(allow_unlit);
   PlanningWorker worker(config_path, enable_control ? &gimbal : nullptr);
-  tools::logger()->info("自瞄实机可视化：{}", enable_control
-    ? "已启用云台跟随，开火位始终关闭" : "仅接收串口反馈，不发送任何控制/开火帧");
+  std::optional<tools::Recorder> recorder;
+  if (record) {
+    recorder.emplace(record_fps);
+    tools::logger()->info("录像已开启：records/ 下保存 .avi 与逐帧云台四元数 .txt，帧率上限 {} Hz",
+      record_fps);
+  }
+  tools::logger()->info("灯条未亮（extinguish）的装甲板：{}",
+    allow_unlit ? "允许跟踪 / 预测 / 瞄准" : "仍按敌方颜色过滤");
+  tools::logger()->info("自瞄实机可视化：{}", headless ? "无头模式，不创建窗口，终端约每秒刷新帧率"
+    : (enable_control ? "已启用云台跟随，开火位始终关闭" : "仅接收串口反馈，不发送任何控制/开火帧"));
   tools::logger()->info("弹速反馈不可用时读取配置默认值 {} m/s", default_speed);
-  if (detect_timing)
+  if (detect_timing && !headless)
     tools::logger()->info("detect 分段计时已开启：T 显示/隐藏计时窗口，R 清除最近 60 帧统计");
 
   const std::string window = enable_control ? "Auto aim MPC - FOLLOW / NO FIRE" : "Auto aim MPC - RX ONLY";
-  cv::namedWindow(window, cv::WINDOW_NORMAL);
-  cv::resizeWindow(window, 1280, 800);
+  if (!headless) {
+    cv::namedWindow(window, cv::WINDOW_NORMAL);
+    cv::resizeWindow(window, 1280, 800);
+  }
+  const cv::Size canvas_size(1600, 1000);
+  const cv::Scalar canvas_background(24, 25, 30);
+  cv::Mat preview_canvas;
+  if (!headless && !enable_control) preview_canvas.create(canvas_size, CV_8UC3);
   cv::Mat image;
   Clock::time_point image_time;
   int frame_count = 0;
+  int fps_frames = 0;
+  auto fps_window_start = Clock::now();
   bool had_pose = false;
   bool window_query_enabled = true;
   bool window_observed = false;
@@ -497,10 +529,12 @@ int run(const std::string & config_path, bool enable_control, bool detect_timing
 
   while (!exiter.exit()) {
     camera.read(image, image_time);
+    const auto frame_read = Clock::now();
     if (image.empty()) continue;
     const auto image_q = gimbal.try_q(image_time);
     const auto feedback = gimbal.feedback();
     const bool pose_valid = image_q.has_value() && feedback.has_value();
+    if (recorder && pose_valid && image_q) recorder->record(image, *image_q, image_time);
     const auto detection_start = Clock::now();
     const auto detections = yolo.detect(image, frame_count++);
     const auto tracking_start = Clock::now();
@@ -523,6 +557,7 @@ int run(const std::string & config_path, bool enable_control, bool detect_timing
       }
     } else if (had_pose) {
       tracker = std::make_unique<auto_aim::Tracker>(config_path, solver);
+      tracker->set_allow_unlit(allow_unlit);
     }
     had_pose = pose_valid;
     const double board_speed = feedback ? feedback->state.bullet_speed : 0;
@@ -547,25 +582,53 @@ int run(const std::string & config_path, bool enable_control, bool detect_timing
     if (view.plan.control && view.trace)
       command_q = from_ypr(view.plan.yaw, view.plan.pitch);
 
-    cv::Mat drawing = image.clone();
-    draw_camera(drawing, detections, target, solver, projection, view, pose_valid);
-    cv::Mat canvas(1000, 1600, CV_8UC3, cv::Scalar(24, 25, 30));
+    if (headless) {
+      ++fps_frames;
+      const auto fps_now = Clock::now();
+      const double elapsed = std::chrono::duration<double>(fps_now - fps_window_start).count();
+      if (elapsed >= 1.0) {
+        const double detection_ms = std::chrono::duration<double, std::milli>(
+          tracking_start - detection_start).count();
+        const double tracker_ms = std::chrono::duration<double, std::milli>(
+          tracking_finish - tracking_start).count();
+        const double image_age = std::chrono::duration<double, std::milli>(
+          fps_now - image_time).count();
+        tools::logger()->info("FPS {:.1f} | detect {:.1f} ms | track {:.1f} ms | image age {:.1f} ms",
+          fps_frames / elapsed, detection_ms, tracker_ms, image_age);
+        fps_frames = 0;
+        fps_window_start = fps_now;
+      }
+      continue;
+    }
+
+    cv::Mat canvas = enable_control ? cv::Mat(canvas_size, CV_8UC3) : preview_canvas;
+    canvas.setTo(canvas_background);
     text(canvas, fmt::format("AUTO AIM: CAMERA -> DETECTION -> TRACKER -> MPC | {} | q / Esc exit",
       enable_control ? "FOLLOW / FIRE OFF" : "RX ONLY"),
       16, 29, command_color, 0.65);
-    const double scale = std::min(960.0 / drawing.cols, 720.0 / drawing.rows);
-    cv::Mat preview;
-    cv::resize(drawing, preview, {}, scale, scale, cv::INTER_AREA);
-    preview.copyTo(canvas(cv::Rect(10 + (960 - preview.cols) / 2,
-      48 + (720 - preview.rows) / 2, preview.cols, preview.rows)));
+    const double scale = std::min(960.0 / image.cols, 720.0 / image.rows);
+    const cv::Size preview_size(
+      std::max(1, cvRound(image.cols * scale)), std::max(1, cvRound(image.rows * scale)));
+    const cv::Rect preview_area(10 + (960 - preview_size.width) / 2,
+      48 + (720 - preview_size.height) / 2, preview_size.width, preview_size.height);
+    cv::Mat preview = canvas(preview_area);
+    cv::Mat drawing = enable_control ? image.clone() : preview;
+    if (!enable_control) cv::resize(image, drawing, preview_size, 0, 0, cv::INTER_LINEAR);
+    draw_camera(drawing, image.size(), detections, target, solver, projection, view, pose_valid);
+    if (enable_control) {
+      cv::Mat resized;
+      cv::resize(drawing, resized, preview_size, 0, 0, cv::INTER_AREA);
+      resized.copyTo(preview);
+    }
     const auto now = Clock::now();
     const double frame_seconds = std::chrono::duration<double>(now - previous_frame).count();
     previous_frame = now;
     const double detection_ms = std::chrono::duration<double, std::milli>(tracking_start - detection_start).count();
     const double tracker_ms = std::chrono::duration<double, std::milli>(tracking_finish - tracking_start).count();
     const double image_age = std::chrono::duration<double, std::milli>(now - image_time).count();
-    text(canvas, fmt::format("{:.1f} FPS | detect {:.1f} ms | track {:.1f} ms | image age {:.1f} ms",
-      frame_seconds > 0 ? 1 / frame_seconds : 0, detection_ms, tracker_ms, image_age), 22, 73,
+    const double read_age = std::chrono::duration<double, std::milli>(frame_read - image_time).count();
+    text(canvas, fmt::format("{:.1f} FPS | detect {:.1f} ms | track {:.1f} ms | read age {:.1f} ms | image age {:.1f} ms",
+      frame_seconds > 0 ? 1 / frame_seconds : 0, detection_ms, tracker_ms, read_age, image_age), 22, 73,
       cv::Scalar(255, 255, 255), 0.55);
     const auto & detect_profile = yolo.timing();
     if (detect_timing && detect_profile.valid) {
@@ -577,6 +640,8 @@ int run(const std::string & config_path, bool enable_control, bool detect_timing
     }
     text(canvas, "Blue detection | Green track | Yellow aim prediction | Magenta MPC / command", 18, 795,
       foreground, 0.53);
+    text(canvas, fmt::format("TX fire request: {}", view.tx_fire_request ? "YES" : "NO"), 18, 768,
+      view.tx_fire_request ? command_color : muted, 0.58);
     text(canvas, fmt::format("Feedback: {} | matched pose: {} | mode: {}", feedback ? "LIVE" : "MISSING",
       pose_valid ? "YES" : "NO", feedback ? gimbal.str(feedback->mode) : "N/A"), 990, 58,
       pose_valid ? tracked_color : reference_color, 0.52);
@@ -667,7 +732,7 @@ int run(const std::string & config_path, bool enable_control, bool detect_timing
   worker.stop();
   timing_panel.close();
   tools::logger()->info("自瞄可视化正常退出：{}，已处理 {} 帧", exit_reason, frame_count);
-  if (!window_closed) cv::destroyWindow(window);
+  if (!headless && !window_closed) cv::destroyWindow(window);
   return 0;
 }
 }  // namespace
@@ -682,12 +747,20 @@ int main(int argc, char * argv[])
   const auto config_path = cli.get<std::string>(0);
   const auto enable_control = cli.get<bool>("enable-control");
   const auto detect_timing = cli.get<bool>("detect-timing");
+  const auto headless = cli.get<bool>("headless");
+  const auto allow_unlit = cli.get<bool>("allow-unlit");
+  const auto record = cli.get<bool>("record");
+  const auto record_fps = cli.get<double>("record-fps");
   if (!cli.check()) {
     cli.printErrors();
     return 1;
   }
+  if (!std::isfinite(record_fps) || record_fps <= 0) {
+    tools::logger()->error("record-fps 必须为正数，当前为 {}", record_fps);
+    return 1;
+  }
   try {
-    return run(config_path, enable_control, detect_timing);
+    return run(config_path, enable_control, detect_timing, headless, allow_unlit, record, record_fps);
   } catch (const std::exception & e) {
     tools::logger()->error("自瞄可视化退出：{}", e.what());
     return 1;
